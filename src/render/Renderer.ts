@@ -42,7 +42,6 @@ export class Renderer {
       m.visible = true; m.scale.setScalar([0.45, 0.6, 0.85][d.type]!); m.material = this.skins[d.type]!; m.rotation.y += 0.04;
     });
   }
-  zoom(on: boolean): void { this.camera.fov = on ? 35.3 : 65; this.camera.updateProjectionMatrix(); }
   setScale(s: number): void { this.gl.setPixelRatio(s); }
   draw(): void { this.gl.render(this.scene, this.camera); }
 }

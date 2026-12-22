@@ -37,9 +37,9 @@ export function hostRoom(code: string, ev: Events): Room {
     const now = performance.now(); match.update(Math.min((now - last) / 1000, 1)); last = now;
     for (const [id, l] of links) {
       if (Date.now() - l.seen > 8000) { links.delete(id); match.leave(id); l.c.close(); }
-      else if (l.c.open) l.c.send({ t: 'state', s: match.view(id) });
+      else if (l.c.open) l.c.send({ t: 'state', s: match.view() });
     }
-    ev.state(match.view(me.id), me.id);
+    ev.state(match.view(), me.id);
   }, 66);
   return { host: match, send: a => { const err = match.act(me.id, a); if (err) ev.note(err); } };
 }

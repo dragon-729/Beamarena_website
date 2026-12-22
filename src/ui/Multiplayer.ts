@@ -1,9 +1,7 @@
 import { hostRoom, joinRoom, newCode, type Room, type Events } from '../net/RoomManager';
-import { calibrate, identify } from '../vision/ColorDetector';
+import { faces, histogram, matchCloth, matchFace, profileFromPhoto, loadFace } from '../vision/Identify';
 import { WEAPONS } from '../game/Solo';
 import type { View } from '../game/Match';
-import { drawRadar } from './Radar';
-import { Vector3 } from 'three';
 import { shotEffect } from '../render/EffectsManager';
 import type { Renderer } from '../render/Renderer';
 import type { AimController } from '../input/AimController';
@@ -16,31 +14,42 @@ export function openMultiplayer(d: Devices): void {
   const box = make('div', document.body); box.id = 'mp';
   const info = make('p', box), list = make('div', box), bar = make('div', box), note = make('p', box);
   const button = (text: string, fn: () => void, parent: Element = bar) => { const b = make('button', parent, text); b.onclick = fn; return b; };
-  let room: Room | undefined, s: View | undefined, me = -1, key = '', firing = false, zoomed = false, next = 0, hp = 100, last = performance.now(), flash = 0;
-  const dir = new Vector3();
+  let room: Room | undefined, s: View | undefined, me = -1, key = '', firing = false, next = 0, hp = 200, last = performance.now();
   const sample = document.createElement('canvas'); sample.width = sample.height = 24;
   const g = sample.getContext('2d', { willReadFrequently: true })!;
-  const pixels = () => {
-    const v = d.video, size = Math.min(v.videoWidth, v.videoHeight) * (zoomed ? 0.03 : 0.06);
-    g.drawImage(v, (v.videoWidth - size) / 2, (v.videoHeight - size) / 2, size, size, 0, 0, 24, 24);
-    return g.getImageData(0, 0, 24, 24).data;
-  };
-  const target = () => identify(pixels(), s!.players.filter(p => p.id !== me && p.band).map(p => ({ id: p.id, hsv: p.band! })));
+  const crop = document.createElement('canvas');
+  let seen = { id: -1, at: 0 }, busy = false;
+  const others = () => s!.players.filter(p => p.id !== me && p.on && p.hp > 0 && p.profile);
   const name = (id: number) => `Player ${id + 1}`;
-  const aimDir = (): [number, number, number] => { dir.set(0, 0, -1).applyQuaternion(d.view.camera.quaternion); return [dir.x, dir.y, dir.z]; };
-  const onDrone = () => s!.drones.some(q => { const t = q.x * dir.x + q.y * dir.y + q.z * dir.z; return q.alive && t > 0 && q.x * q.x + q.y * q.y + q.z * q.z - t * t < 0.5; });
+  // faces are slow to check, so look in the middle of the picture a few times a second
+  setInterval(async () => {
+    const v = d.video; if (busy || s?.phase !== 'play' || !v.videoWidth) return;
+    busy = true;
+    try {
+      const w = crop.width = v.videoWidth * 0.6, h = crop.height = v.videoHeight * 0.6;
+      crop.getContext('2d')!.drawImage(v, (v.videoWidth - w) / 2, (v.videoHeight - h) / 2, w, h, 0, 0, w, h);
+      for (const f of await faces(crop)) {
+        const b = f.detection.box; // crosshair on the face or the body under it
+        if (w / 2 < b.x - b.width / 2 || w / 2 > b.x + b.width * 1.5 || h / 2 < b.y || h / 2 > b.y + b.height * 4) continue;
+        const id = matchFace(f.descriptor, others());
+        if (id >= 0) seen = { id, at: performance.now() };
+      }
+    } catch { note.textContent = 'Face check failed; using clothes only.'; }
+    busy = false;
+  }, 350);
+  const target = () => {
+    if (performance.now() - seen.at < 600 && others().some(p => p.id === seen.id)) return seen.id;
+    const v = d.video, size = Math.min(v.videoWidth, v.videoHeight) * 0.08;
+    g.drawImage(v, (v.videoWidth - size) / 2, (v.videoHeight - size) / 2, size, size, 0, 0, 24, 24);
+    return matchCloth(histogram(g.getImageData(0, 0, 24, 24).data), others());
+  };
 
   function lobby(state: View): void {
-    const k = JSON.stringify([state.mode, state.phase, state.players.map(p => [p.id, p.ready, p.band, p.score, p.on])]);
+    const k = JSON.stringify([state.phase, state.winner, state.players.map(p => [p.id, p.ready, !!p.profile, p.on])]);
     if (k === key) return; key = k; list.textContent = '';
-    make('p', list, state.mode === 'drones' ? 'Mode: Drone race (most drone kills wins)' : 'Mode: Battle (knock out players; drones attack too)');
-    for (const p of [...state.players].sort((a, b) => b.score - a.score)) {
-      const row = make('p', list, `${name(p.id)}${p.id === me ? ' (you)' : ''}: ${state.phase === 'over' ? p.score + (state.mode === 'drones' ? ' drones' : ' knockouts') : (p.ready ? 'ready' : 'not ready') + (p.band ? ', band scanned' : '')} `);
-      if (p.band) make('span', row, '●').style.color = `hsl(${p.band[0]} 100% 50%)`;
-      if (state.mode === 'fight' && state.phase === 'lobby' && p.id !== me) button('Scan band', () => {
-        const hsv = calibrate(pixels());
-        if (hsv) room!.send({ t: 'band', target: p.id, hsv }); else note.textContent = 'Too dull or dark. Fill the circle with a bright band in good light.';
-      }, row);
+    make('p', list, state.phase !== 'over' ? 'Battle: last player standing wins' : state.winner < 0 ? 'Draw!' : state.winner === me ? 'You win! 🏆' : `${name(state.winner)} wins!`);
+    for (const p of state.players) {
+      const row = make('p', list, `${name(p.id)}${p.id === me ? ' (you)' : ''}: ${state.phase === 'over' ? (p.hp > 0 ? p.hp + ' HP' : 'out') : (p.ready ? 'ready' : 'not ready') + (p.profile ? ', photo added' : '')} `);
     }
   }
   const events: Events = {
@@ -49,24 +58,32 @@ export function openMultiplayer(d: Devices): void {
       s = state; me = id; const p = state.players.find(x => x.id === me); if (!p) return;
       const playing = state.phase === 'play' || state.phase === 'countdown';
       box.hidden = playing;
-      if (!playing) { firing = false; drawRadar([], dir, null); lobby(state); return; }
-      if (p.hp < hp) { flash = performance.now() + 600; d.sound.play('hurt'); navigator.vibrate?.(80); }
+      if (!playing) { firing = false; lobby(state); return; }
+      if (p.hp < hp) { d.sound.play('hurt'); navigator.vibrate?.(80); }
       hp = p.hp;
-      const rivals = state.players.filter(x => x.id !== me).map(x => `P${x.id + 1}:${x.score}`).join(' ');
-      $('hud').textContent = state.phase === 'countdown' ? `Starting in ${Math.ceil(state.time)}` : p.respawn > 0 ? `Respawn in ${Math.ceil(p.respawn)}` :
-        `HP ${p.hp}  ${WEAPONS[p.weapon]!.name} ${p.reloading > 0 ? 'reloading' : p.ammo[p.weapon]}  ${Math.ceil(state.time)}s  ${state.mode === 'drones' ? 'Drones' : 'Knockouts'} ${p.score}  ${rivals}`;
-      aimDir(); drawRadar(state.drones, dir, performance.now() < flash ? state.from : null);
+      const rivals = state.players.filter(x => x.id !== me).map(x => `P${x.id + 1}:${x.hp}HP`).join(' ');
+      $('hud').textContent = state.phase === 'countdown' ? `Starting in ${Math.ceil(state.time)}` : p.hp <= 0 ? `You are out! Watching… ${rivals}` :
+        `HP ${p.hp}  Ammo ${p.reloading > 0 ? 'reloading' : p.ammo}  ${Math.ceil(state.time)}s  ${rivals}`;
     },
   };
   function enter(code: string, hosting: boolean): void {
     room = (hosting ? hostRoom : joinRoom)(code, events);
-    bar.textContent = ''; info.textContent = `Room ${code}. Pick a mode, then tap Ready. Battle also needs band scans.`;
+    bar.textContent = ''; info.textContent = `Room ${code}. Add your photo, then tap Ready.`;
     const url = `${location.origin}${location.pathname}?room=${code}`;
     button('Share link', () => { (navigator.share ? navigator.share({ url }) : navigator.clipboard.writeText(url)).catch(() => (note.textContent = url)); });
+    const file = make('input', box); file.type = 'file'; file.accept = 'image/*'; file.hidden = true;
+    file.onchange = async () => {
+      const f = file.files?.[0]; if (!f) return;
+      note.textContent = 'Reading photo…';
+      try { room!.send({ t: 'profile', ...(await profileFromPhoto(f)) }); note.textContent = 'Photo added.'; }
+      catch (e) { note.textContent = (e as Error).message; }
+      file.value = '';
+    };
+    button('My photo', () => file.click());
+    loadFace().catch(() => (note.textContent = 'Could not load face models. Check internet.'));
     button('Ready', () => room!.send({ t: 'ready' }));
     const m = room.host;
     if (m) {
-      button('Change mode', () => { if (m.phase === 'lobby') m.mode = m.mode === 'drones' ? 'fight' : 'drones'; });
       button('Start / Rematch', () => { if (m.phase === 'over') m.toLobby(); else note.textContent = m.start() ?? ''; });
     }
     button('Main menu', () => location.assign(location.pathname));
@@ -82,20 +99,18 @@ export function openMultiplayer(d: Devices): void {
   const fire = swapOut('fire');
   fire.onpointerdown = e => { fire.setPointerCapture(e.pointerId); firing = true; };
   fire.onpointerup = fire.onpointercancel = fire.onlostpointercapture = () => (firing = false);
-  for (const id of ['swap', 'reload', 'shield'] as const) swapOut(id).onpointerdown = () => room?.send({ t: id });
-  swapOut('nade').onpointerdown = () => { if (s?.phase === 'play') { d.sound.play('grenade'); room!.send({ t: 'grenade', dir: aimDir(), target: s.mode === 'fight' ? target() : -1 }); } };
-  swapOut('zoom').onpointerdown = () => { zoomed = !zoomed && s?.players.find(p => p.id === me)?.weapon === 2; d.view.zoom(zoomed); d.video.style.transform = zoomed ? 'scale(2)' : ''; };
+  swapOut('reload').onpointerdown = () => room?.send({ t: 'reload' });
   document.addEventListener('visibilitychange', () => { firing = false; if (!document.hidden) d.restart().catch(() => {}); });
 
   const frame = (now: number) => {
     const dt = Math.min((now - last) / 1000, 0.25); last = now;
-    d.aim.apply(d.view.camera.quaternion); d.view.update(dt); d.view.sync(s?.phase === 'play' ? s.drones : [], 0.3);
+    d.aim.apply(d.view.camera.quaternion); d.view.update(dt); 
     const p = s?.players.find(x => x.id === me);
-    if (firing && s?.phase === 'play' && p && p.respawn <= 0 && p.reloading <= 0 && now >= next) {
-      next = now + 1000 / WEAPONS[p.weapon]!.rate;
-      const aimed = aimDir(), t = s.mode === 'fight' ? target() : -1;
-      room!.send({ t: 'fire', target: t, dir: aimed });
-      d.view.shoot(); const hit = t >= 0 || onDrone(); shotEffect(hit); d.sound.play(hit ? 'hit' : 'fire'); navigator.vibrate?.(10);
+    if (firing && s?.phase === 'play' && p && p.hp > 0 && p.reloading <= 0 && now >= next) {
+      next = now + 1000 / WEAPONS[0].rate;
+      const t = target();
+      room!.send({ t: 'fire', target: t });
+      d.view.shoot(); const hit = t >= 0; shotEffect(hit); d.sound.play(hit ? 'hit' : 'fire'); navigator.vibrate?.(10);
     }
     d.view.draw(); d.tick(dt, room?.ping ? `ping ${room.ping()} ms` : room ? 'host' : ''); requestAnimationFrame(frame);
   };

@@ -18,7 +18,7 @@ const canvas = $<HTMLCanvasElement>('view');
 const camera = new CameraManager($<HTMLVideoElement>('cam'));
 const sound = new SoundGenerator(), loop = new FixedStep(), perf = new PerformanceMonitor($('perf'));
 let view: Renderer, aim: AimController;
-let game = new Solo(), zoomed = false, hits = 0, flash = 0, hudWait = 0, firing = false, last = 0, raf = 0, started = false, camState = 'off';
+let game = new Solo(), hits = 0, flash = 0, hudWait = 0, firing = false, last = 0, raf = 0, started = false, camState = 'off';
 
 const dir = new Vector3();
 const quality = new QualityManager(), val = (id: string) => $<HTMLInputElement>(id).value;
@@ -35,16 +35,13 @@ function tick(dt: number, info: string): void {
 const buzz = (ms: number) => { if ($<HTMLInputElement>('vib').checked) navigator.vibrate?.(ms); };
 function hud(): void {
   const g = game;
-  $('hud').textContent = g.respawn > 0 ? `Respawn in ${Math.ceil(g.respawn)}` :
-    `HP ${g.hp}  ${WEAPONS[g.weapon]!.name} ${g.reloading > 0 ? 'reloading' : g.ammo[g.weapon]}  ${Math.ceil(g.time)}s  Score ${g.score}  Wave ${g.wave}`;
-  $('nade').textContent = `Grenade ${g.grenades}`;
-  $('shield').textContent = g.shield > 0 ? 'Shield on' : g.shieldWait > 0 ? `Shield ${Math.ceil(g.shieldWait)}` : 'Shield';
+  $('hud').textContent = `HP ${g.hp}  ${WEAPONS[g.weapon]!.name} ${g.reloading > 0 ? 'reloading' : g.ammo[g.weapon]}  ${Math.ceil(g.time)}s  Score ${g.score}  Wave ${g.wave}`;
   drawRadar(g.drones, dir, flash > 0 ? g.hitFrom : null);
 }
 function finish(): void {
   firing = false; started = false; camera.stop(); camState = 'off'; sound.play('end');
   const best = saveBest(game.level, game.score);
-  $('msg').textContent = `Match over. Score ${game.score}, drones ${game.kills}, wave ${game.wave}, best ${best}.`;
+  $('msg').textContent = `${game.hp <= 0 ? 'You died!' : 'Time up!'} Score ${game.score}, drones ${game.kills}, wave ${game.wave}, best ${best}.`;
   $('go').textContent = 'Play again'; $<HTMLButtonElement>('go').disabled = false; $('start').hidden = false;
 }
 function frame(now: number): void {
@@ -84,21 +81,14 @@ $('go').addEventListener('click', async () => {
     view ??= new Renderer(canvas); aim ??= new AimController(canvas); applySettings();
     game = new Solo($<HTMLSelectElement>('level').value as Difficulty); hits = 0; flash = 0;
     sound.enabled = $<HTMLInputElement>('snd').checked; sound.play('start');
-    document.body.classList.toggle('left', $<HTMLInputElement>('lefty').checked);
-    zoomed = false; view.zoom(false); $('cam').style.transform = '';
+    aim.recenter();
     started = true; $('start').hidden = true; run();
   } catch (e) { $('msg').textContent = (e as Error).message; go.disabled = false; }
 });
 const fire = $('fire');
 fire.addEventListener('pointerdown', e => { fire.setPointerCapture(e.pointerId); firing = true; });
 for (const n of ['pointerup', 'pointercancel', 'lostpointercapture']) fire.addEventListener(n, () => (firing = false));
-$('swap').addEventListener('pointerdown', () => { game.swap(); if (zoomed && game.weapon !== 2) setZoom(false); });
 $('reload').addEventListener('pointerdown', () => { if (game.reload()) sound.play('reload'); });
-$('shield').addEventListener('pointerdown', () => { if (game.raiseShield()) sound.play('shield'); });
-$('nade').addEventListener('pointerdown', () => { if (game.grenade(dir)) { sound.play('grenade'); buzz(100); } });
-function setZoom(on: boolean): void { zoomed = on; view.zoom(on); $('cam').style.transform = on ? 'scale(2)' : ''; }
-$('zoom').addEventListener('pointerdown', () => { if (zoomed || game.weapon === 2) setZoom(!zoomed); });
-$('center').addEventListener('click', () => aim?.recenter());
 canvas.addEventListener('webglcontextlost', e => { e.preventDefault(); cancelAnimationFrame(raf); });
 canvas.addEventListener('webglcontextrestored', run);
 document.addEventListener('visibilitychange', () => {
@@ -109,12 +99,11 @@ document.addEventListener('visibilitychange', () => {
 $('multi').addEventListener('click', async () => {
   try {
     sound.unlock(); sound.enabled = $<HTMLInputElement>('snd').checked;
-    document.body.classList.toggle('left', $<HTMLInputElement>('lefty').checked);
     const DOE = window.DeviceOrientationEvent as unknown as { requestPermission?: () => Promise<string> } | undefined;
     await DOE?.requestPermission?.().catch(() => 'denied');
-    await startCamera();
+    await camera.start(true);
     view ??= new Renderer(canvas); aim ??= new AimController(canvas); applySettings();
     started = false; cancelAnimationFrame(raf); $('start').hidden = true;
-    view.sync(new Solo().drones); openMultiplayer({ tick, view, aim, sound, video: $<HTMLVideoElement>('cam'), restart: startCamera });
+    view.sync([]); $('radar').hidden = true; openMultiplayer({ tick, view, aim, sound, video: $<HTMLVideoElement>('cam'), restart: () => camera.start(true) });
   } catch (e) { $('msg').textContent = (e as Error).message; }
 });

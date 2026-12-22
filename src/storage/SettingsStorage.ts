@@ -1,4 +1,4 @@
-const IDS = ['level', 'snd', 'vol', 'vib', 'lefty', 'sens', 'gfx'];
+const IDS = ['level', 'snd', 'vol', 'vib', 'sens', 'gfx'];
 export function bindSettings(): void {
   for (const id of IDS) {
     const el = document.getElementById(id) as HTMLInputElement;
